@@ -1,4 +1,4 @@
-name: "juhpat2"
+name: "pat2"
 
 on:
   workflow_dispatch:
@@ -14,23 +14,12 @@ concurrency:
 # ============================================================
 # JOBS
 # ============================================================
-
 jobs:
-
   run:
-
     runs-on: ubuntu-latest
-
-    # ========================================================
-    # MATRIX TARGET
-    # ========================================================
-
     strategy:
-
       fail-fast: false
-
       matrix:
-
         target:
           - '21'
           - '22'
@@ -54,86 +43,50 @@ jobs:
           - '40'
 
     steps:
-
       # ============================================================
-      # CHECKOUT
+      # CHECKOUT & PYTHON
       # ============================================================
-
       - name: Checkout Repository
-
         uses: actions/checkout@v4
 
-      # ============================================================
-      # PYTHON
-      # ============================================================
-
       - name: Set up Python
-
         uses: actions/setup-python@v5
-
         with:
           python-version: '3.10'
 
       # ============================================================
       # INSTALL SYSTEM PACKAGES
       # ============================================================
-
       - name: Install Google Chrome & Rclone System
-
         run: |
-
           set -e
-
           sudo apt-get update
-
-          sudo apt-get install -y \
-            wget \
-            curl \
-            rclone \
-            fuse3
-
+          sudo apt-get install -y wget curl rclone fuse3
           if ! command -v google-chrome >/dev/null 2>&1; then
             wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
             sudo apt-get install -y ./google-chrome-stable_current_amd64.deb
           fi
-
           sudo rm -f /usr/bin/chromedriver
-
           google-chrome --version || true
           rclone version
 
       # ============================================================
       # PYTHON PACKAGES
       # ============================================================
-
       - name: Install Python Packages
-
         run: |
-
           set -e
-
           python -m pip install --upgrade pip
-
-          pip install \
-            requests \
-            selenium \
-            selenium-stealth \
-            colorama \
-            certifi \
-            urllib3
+          pip install requests selenium selenium-stealth colorama certifi urllib3
 
       # ============================================================
       # SETUP RCLONE GOOGLE DRIVE
       # ============================================================
-
       - name: Setup Rclone Google Drive
-
         env:
           RAW_GCP_KEY: ${{ secrets.GCP_SA_KEY }}
           RAW_DRIVE_ID: ${{ secrets.DRIVE_FILE_ID }}
-
         run: |
-
           set -e
           mkdir -p /home/runner/.config/rclone
           printf '%s' "$RAW_GCP_KEY" | base64 -w 0 > /tmp/sa_b64.txt
@@ -177,14 +130,11 @@ jobs:
           chmod 600 /home/runner/.config/rclone/sa.json
           chmod 600 /home/runner/.config/rclone/rclone.conf
           rclone listremotes
-          rclone lsd gdrive: --max-depth 1
 
       # ============================================================
       # MOUNT GOOGLE DRIVE (REAL-TIME WRITE BACK 5 SECONDS)
       # ============================================================
-
       - name: Mount Folder SF
-
         run: |
           set -e
           mkdir -p ./drive_sf
@@ -204,29 +154,33 @@ jobs:
           fi
 
       # ============================================================
-      # RUN BOTS (DENGAN TIMEOUT 340 MENIT / 5 JAM 40 MENIT)
+      # RUN BOTS (LIVE MONITOR - TIMEOUT 5h 40m)
       # ============================================================
-
-      - name: Run All Subfolder Bots In Parallel (Timeout 5h 40m)
-
+      - name: Run All Subfolder Bots (Live Monitor)
+        env:
+          TARGET_FOLDER: ${{ matrix.target }}
         run: |
-
           set +e
-
-          # Jalankan timeout 340 menit (5 jam 40 menit). Exit code 124 menandakan timeout tercapai.
+          
           timeout 340m python3 <<'PYTHON'
           import os
           import signal
           import subprocess
           import sys
           import time
+          import threading
+          import glob
+          from concurrent.futures import ThreadPoolExecutor
 
           def handle_sigterm(signum, frame):
-              print("[+] Batas waktu 340 menit tercapai. Menghentikan semua bot secara halus...")
+              print("\n[+] Batas waktu 340 menit tercapai. Menghentikan semua bot...")
+              global shutdown_flag
+              shutdown_flag = True
               raise KeyboardInterrupt
           signal.signal(signal.SIGTERM, handle_sigterm)
 
-          target = "${{ matrix.target }}"
+          shutdown_flag = False
+          target = os.environ.get("TARGET_FOLDER", "1")
           target_dir = os.path.join("./drive_sf", target)
 
           print("=" * 60)
@@ -234,79 +188,121 @@ jobs:
           print(f"TARGET FOLDER : {target_dir}")
           print("=" * 60)
 
-          processes = []
+          print_lock = threading.Lock()
+          def safe_print(*args, **kwargs):
+              with print_lock: print(*args, **kwargs, flush=True)
 
-          def run_bot_loop(bot_dir):
+          active_bots = {}
+
+          def bot_worker(path_file, stop_event):
+              path_folder = os.path.dirname(path_file)
+              nama_akun = os.path.basename(path_folder)
+
+              # Pake bash loop buat auto-restart kalau sm.py crash
               cmd = (
-                  "echo '[+] Waktu tunggu 10 menit sebelum menjalankan sm.py...'; "
+                  "echo '[+] Menunggu 10 menit sebelum menjalankan sm.py...'; "
                   "sleep 600; "
                   "while true; do "
                   "python3 sm.py; "
                   "EXIT_CODE=$?; "
-                  f'echo "[!] Bot di {bot_dir} berhenti dengan code $EXIT_CODE"; '
+                  f'echo "[!] Bot di {nama_akun} berhenti dengan code $EXIT_CODE"; '
                   'echo "[!] Restart dalam 5 detik..."; '
                   "sleep 5; "
                   "done"
               )
-              process = subprocess.Popen(
-                  cmd,
-                  shell=True,
-                  cwd=bot_dir,
-                  executable="/bin/bash",
-                  start_new_session=True
-              )
-              return process
 
-          if not os.path.exists(target_dir):
-              print(f"[!] ERROR: Folder {target_dir} tidak ditemukan di Google Drive!")
-              sys.exit(1)
+              while not stop_event.is_set() and not shutdown_flag:
+                  try:
+                      proses = subprocess.Popen(
+                          cmd,
+                          shell=True,
+                          cwd=path_folder,
+                          executable="/bin/bash",
+                          start_new_session=True,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,
+                          text=True,
+                          bufsize=1,
+                          universal_newlines=True
+                      )
+                      active_bots[nama_akun]['process'] = proses
 
-          for root, dirs, files in os.walk(target_dir):
-              if "sm.py" in files:
-                  print(f"==> Menjalankan Bot Real-time di: {root}")
-                  process = run_bot_loop(root)
-                  processes.append(process)
+                      for line in iter(proses.stdout.readline, ''):
+                          if stop_event.is_set() or shutdown_flag:
+                              # Bunuh seluruh process group (bash + python)
+                              try: os.killpg(os.getpgid(proses.pid), signal.SIGTERM)
+                              except: pass
+                              break
+                          if not line: break
+                          safe_print(f"[{nama_akun}] {line.rstrip()}")
 
-          if not processes:
-              print(f"[!] ERROR: Tidak ditemukan sm.py di dalam {target_dir}")
-              sys.exit(1)
+                      exit_code = proses.wait()
+                      if stop_event.is_set() or shutdown_flag:
+                          break
 
-          print(f"\n[+] Total bot berjalan: {len(processes)}\n")
+                  except Exception as e:
+                      safe_print(f"❌ [{nama_akun}] Error: {e}")
+                      stop_event.wait(10)
 
-          try:
-              while True:
-                  alive_count = 0
-                  for process in processes:
-                      if process.poll() is None:
-                          alive_count += 1
-                  if alive_count == 0:
-                      print("[!] Semua bot process berhenti!")
-                      break
-                  time.sleep(60)
-          except KeyboardInterrupt:
-              print("[!] Workflow dihentikan / Timeout 340 menit tercapai.")
+          if __name__ == "__main__":
+              print(f"👀 SISTEM MONITOR GITHUB ACTIONS AKTIF UNTUK FOLDER {target}!\n")
+              executor = ThreadPoolExecutor(max_workers=20) 
 
-          print("\n" + "=" * 60)
-          print("[+] Menghentikan semua bot dengan bersih...")
-          print("=" * 60)
-
-          for process in processes:
               try:
-                  if process.poll() is None:
-                      os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-              except Exception as e:
-                  print(f"[!] Gagal TERM process {process.pid}: {e}")
+                  while not shutdown_flag:
+                      # 1. SCAN FOLDER AKUN
+                      daftar_file = glob.glob(os.path.join(target_dir, "*", "sm.py"))
 
-          time.sleep(5)
+                      # 2. DETEKSI AKUN BARU
+                      for f in daftar_file:
+                          if shutdown_flag: break
+                          
+                          path_folder = os.path.dirname(f)
+                          nama_akun = os.path.basename(path_folder)
+                          
+                          if nama_akun not in active_bots:
+                              safe_print(f"🚀 [SISTEM] Menemukan akun BARU: {nama_akun}. Menyalakan...")
+                              stop_event = threading.Event()
+                              active_bots[nama_akun] = {'stop_event': stop_event, 'process': None}
+                              
+                              executor.submit(bot_worker, f, stop_event)
+                              
+                              # Jeda 5 detik biar gak terlalu borongan
+                              time.sleep(5)
 
-          for process in processes:
-              try:
-                  if process.poll() is None:
-                      os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-              except Exception as e:
-                  print(f"[!] Gagal KILL process {process.pid}: {e}")
+                      # 3. DETEKSI FOLDER DIHAPUS
+                      for nama_akun in list(active_bots.keys()):
+                          if shutdown_flag: break
+                          
+                          folder_exists = os.path.exists(os.path.join(target_dir, nama_akun))
+                          
+                          if not folder_exists:
+                              safe_print(f"\n🛑 [SISTEM] Folder '{nama_akun}' DIHAPUS! Mematikan bot...")
+                              active_bots[nama_akun]['stop_event'].set()
+                              
+                              proc = active_bots[nama_akun].get('process')
+                              if proc and proc.poll() is None:
+                                  try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                                  except: pass
+                                  
+                              del active_bots[nama_akun]
 
-          print("\n[+] Semua bot sudah dihentikan dengan sukses.")
+                      # 4. Jeda sebelum scan lagi
+                      for _ in range(30):
+                          if shutdown_flag: break
+                          time.sleep(1)
+
+              except KeyboardInterrupt:
+                  print("\n[!] Monitor dihentikan manual / Timeout.")
+
+              print("\n[+] Membersihkan semua bot...")
+              for nama_akun, data in active_bots.items():
+                  data['stop_event'].set()
+                  proc = data.get('process')
+                  if proc and proc.poll() is None:
+                      try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                      except: pass
+              print("[+] Selesai.")
           PYTHON
 
           EXIT_CODE=$?
@@ -320,16 +316,12 @@ jobs:
           fi
 
       # ============================================================
-      # UNMOUNT & FLUSH CACHE CLEANLY (MENINGGALKAN COPY CONFLICT)
+      # UNMOUNT & FLUSH CACHE CLEANLY
       # ============================================================
-
       - name: Unmount And Flush Cache Cleanly
-
         if: always()
-
         run: |
-
           echo "[+] Meng-unmount Google Drive agar Rclone mem-flush cache terakhir secara bersih..."
-          fusermount -u ./drive_sf || umount ./drive_sf || true
+          fusermount -u ./drive_sf || umount ./drive_sf || exit 0
           sleep 5
           echo "[+] Penyimpanan ke Google Drive SELESAI PERMANEN."
