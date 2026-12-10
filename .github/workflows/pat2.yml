@@ -161,7 +161,7 @@ jobs:
           TARGET_FOLDER: ${{ matrix.target }}
         run: |
           set +e
-          
+
           timeout 340m python3 <<'PYTHON'
           import os
           import signal
@@ -170,7 +170,22 @@ jobs:
           import time
           import threading
           import glob
+          from datetime import datetime, timezone, timedelta
           from concurrent.futures import ThreadPoolExecutor
+
+          # Zona Waktu Indonesia Barat (WIB = UTC + 7 Jam)
+          WIB_TZ = timezone(timedelta(hours=7))
+
+          def get_wib_now():
+              return datetime.now(WIB_TZ)
+
+          def is_maintenance_time():
+              """Maintenance Harian: Jam 07:55 WIB s/d 08:40 WIB."""
+              now_wib = get_wib_now()
+              curr_time = now_wib.time()
+              start_maint = datetime.strptime("07:55", "%H:%M").time()
+              end_maint = datetime.strptime("08:40", "%H:%M").time()
+              return start_maint <= curr_time <= end_maint
 
           def handle_sigterm(signum, frame):
               print("\n[+] Batas waktu 340 menit tercapai. Menghentikan semua bot...")
@@ -194,14 +209,26 @@ jobs:
 
           active_bots = {}
 
+          def stop_all_bots():
+              """Mematikan seluruh bot yang sedang berjalan secara bersih."""
+              for nama_akun in list(active_bots.keys()):
+                  data = active_bots.get(nama_akun)
+                  if data:
+                      data['stop_event'].set()
+                      proc = data.get('process')
+                      if proc and proc.poll() is None:
+                          try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                          except: pass
+              active_bots.clear()
+
           def bot_worker(path_file, stop_event):
               path_folder = os.path.dirname(path_file)
               nama_akun = os.path.basename(path_folder)
 
-              # Pake bash loop buat auto-restart kalau sm.py crash
+              # Menjalankan sm.py dengan loop auto-restart
               cmd = (
-                  "echo '[+] Menunggu 10 menit sebelum menjalankan sm.py...'; "
-                  "sleep 600; "
+                  "echo '[+] Menunggu 5 menit sebelum menjalankan sm.py...'; "
+                  "sleep 300; "
                   "while true; do "
                   "python3 sm.py; "
                   "EXIT_CODE=$?; "
@@ -229,7 +256,6 @@ jobs:
 
                       for line in iter(proses.stdout.readline, ''):
                           if stop_event.is_set() or shutdown_flag:
-                              # Bunuh seluruh process group (bash + python)
                               try: os.killpg(os.getpgid(proses.pid), signal.SIGTERM)
                               except: pass
                               break
@@ -247,15 +273,43 @@ jobs:
           if __name__ == "__main__":
               print(f"👀 SISTEM MONITOR GITHUB ACTIONS AKTIF UNTUK FOLDER {target}!\n")
               executor = ThreadPoolExecutor(max_workers=20) 
+              last_reset_date = None
 
               try:
                   while not shutdown_flag:
-                      # 1. SCAN FOLDER AKUN
+                      now_wib = get_wib_now()
+
+                      # ------------------------------------------------------------
+                      # 1. PENGECEKAN MAINTENANCE HARIAN (07:55 - 08:40 WIB)
+                      # ------------------------------------------------------------
+                      if is_maintenance_time():
+                          if active_bots:
+                              safe_print(f"\n[MAINTENANCE HARIAN] Jam {now_wib.strftime('%H:%M:%S')} WIB. Mematikan seluruh bot untuk Standby...")
+                              stop_all_bots()
+
+                          safe_print(f"[MAINTENANCE HARIAN] Server Maintenance. Standby hingga 08:40 WIB... ({now_wib.strftime('%H:%M:%S')} WIB)")
+                          for _ in range(30):
+                              if shutdown_flag: break
+                              time.sleep(1)
+                          continue
+
+                      # ------------------------------------------------------------
+                      # 2. PENGECEKAN RESET HARIAN (Tepat Jam 04:05 WIB)
+                      # ------------------------------------------------------------
+                      today_str = now_wib.strftime("%Y-%m-%d")
+                      if now_wib.hour == 4 and now_wib.minute == 5 and last_reset_date != today_str:
+                          safe_print(f"\n[RESET HARIAN] Jam 04:05 WIB. Merestart seluruh bot untuk tanggal baru...")
+                          stop_all_bots()
+                          last_reset_date = today_str
+                          time.sleep(10)
+
+                      # ------------------------------------------------------------
+                      # 3. SCAN FOLDER AKUN UNTUK BOT BARU
+                      # ------------------------------------------------------------
                       daftar_file = glob.glob(os.path.join(target_dir, "*", "sm.py"))
 
-                      # 2. DETEKSI AKUN BARU
                       for f in daftar_file:
-                          if shutdown_flag: break
+                          if shutdown_flag or is_maintenance_time(): break
                           
                           path_folder = os.path.dirname(f)
                           nama_akun = os.path.basename(path_folder)
@@ -266,11 +320,11 @@ jobs:
                               active_bots[nama_akun] = {'stop_event': stop_event, 'process': None}
                               
                               executor.submit(bot_worker, f, stop_event)
-                              
-                              # Jeda 5 detik biar gak terlalu borongan
                               time.sleep(5)
 
-                      # 3. DETEKSI FOLDER DIHAPUS
+                      # ------------------------------------------------------------
+                      # 4. DETEKSI FOLDER DIHAPUS
+                      # ------------------------------------------------------------
                       for nama_akun in list(active_bots.keys()):
                           if shutdown_flag: break
                           
@@ -287,7 +341,9 @@ jobs:
                                   
                               del active_bots[nama_akun]
 
-                      # 4. Jeda sebelum scan lagi
+                      # ------------------------------------------------------------
+                      # 5. JEDA SCANNER UTAMA
+                      # ------------------------------------------------------------
                       for _ in range(30):
                           if shutdown_flag: break
                           time.sleep(1)
@@ -296,12 +352,7 @@ jobs:
                   print("\n[!] Monitor dihentikan manual / Timeout.")
 
               print("\n[+] Membersihkan semua bot...")
-              for nama_akun, data in active_bots.items():
-                  data['stop_event'].set()
-                  proc = data.get('process')
-                  if proc and proc.poll() is None:
-                      try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                      except: pass
+              stop_all_bots()
               print("[+] Selesai.")
           PYTHON
 
